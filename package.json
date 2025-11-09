@@ -10,7 +10,8 @@
     "start": "tsc && node --require source-map-support/register dist/src/server.js",
     "simulation": "tsc && node --require source-map-support/register dist/src/simulation.js",
     "lint": "tsc && eslint",
-    "test": "tsc || exit ; eslint ; mocha --require source-map-support/register dist/test",
+    "test": "tsc && mocha dist/test/**/*.test.js",
+    "test:lint": "tsc && eslint && mocha dist/test/**/*.test.js",
     "coverage": "c8 npm test",
     "prepare": "husky"
   },
