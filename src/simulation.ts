@@ -15,7 +15,7 @@ import { Board } from './board.js';
  */
 async function simulationMain(): Promise<void> {
     const filename = process.argv[2] ?? 'boards/ab.txt';
-    const players = Number(process.argv[3] ?? 3);
+    const players = Number(process.argv[3] ?? 6);
     const tries = Number(process.argv[4] ?? 50);
     const maxDelayMilliseconds = Number(process.argv[5] ?? 200);
 
