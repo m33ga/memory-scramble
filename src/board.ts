@@ -17,7 +17,7 @@ type CardState =
  * Represents a player's state in the game.
  */
 type PlayerState = 
-    | { phase: 'none', previousCards?: Array<[number, number]> } // player has no cards controlled, optionally tracks previous turn's cards
+    | { phase: 'none' } // player has no cards controlled
     | { phase: 'first', row: number, col: number, card: string } // player controls first card
     | { phase: 'matched', row1: number, col1: number, row2: number, col2: number, card: string }; // player matched two cards
 
@@ -44,6 +44,8 @@ export class Board {
     private readonly players: Map<string, PlayerState>;
     // maps position to list of waiting players who want to control that card
     private readonly waitQueue: Map<string, Array<{ resolve: () => void, reject: (err: Error) => void }>>;
+    // maps position to the player who most recently revealed this face-up uncontrolled card
+    private readonly revealedBy: Map<string, string>;
 
     // Abstraction function:
     //   AF(rows, cols, grid, states, players, waitQueue) = a Memory Scramble game board with
@@ -92,6 +94,7 @@ export class Board {
         this.states = [];
         this.players = new Map();
         this.waitQueue = new Map();
+        this.revealedBy = new Map();
         
         // Initialize grid and states
         for (let r = 0; r < rows; r++) {
@@ -285,15 +288,24 @@ export class Board {
         
         if (playerState.phase === 'none') {
             // Rule 3-B: Turn down this player's uncontrolled face-up cards from previous turn
-            if (playerState.previousCards) {
-                for (const [r, c] of playerState.previousCards) {
+            for (let r = 0; r < this.rows; r++) {
+                for (let c = 0; c < this.cols; c++) {
+                    const key = `${r},${c}`;
                     const state = this.states[r]?.[c];
                     const card = this.grid[r]?.[c];
+                    
+                    // Only turn down cards that:
+                    // 1. Still exist on the board
+                    // 2. Are face up
+                    // 3. Are not controlled
+                    // 4. Were revealed by THIS player
                     if (state !== undefined && card !== undefined && 
-                        state.status === 'up' && state.controller === undefined) {
+                        state.status === 'up' && state.controller === undefined &&
+                        this.revealedBy.get(key) === playerId) {
                         const stateRow = this.states[r];
                         assert(stateRow !== undefined);
                         stateRow[c] = { status: 'down' };
+                        this.revealedBy.delete(key);
                     }
                 }
             }
@@ -341,6 +353,8 @@ export class Board {
             const stateRow = this.states[row];
             assert(stateRow !== undefined);
             stateRow[col] = { status: 'up', card, controller: playerId };
+            // This player is now taking control, so update who revealed it
+            this.revealedBy.set(`${row},${col}`, playerId);
             this.players.set(playerId, { phase: 'first', row, col, card });
             this.checkRep();
             return this.look(playerId);
@@ -391,7 +405,8 @@ export class Board {
             const firstStateRow = this.states[firstRow];
             assert(firstStateRow !== undefined);
             firstStateRow[firstCol] = { status: 'up', card: firstCard, controller: undefined };
-            this.players.set(playerId, { phase: 'none', previousCards: [[firstRow, firstCol]] });
+            this.revealedBy.set(`${firstRow},${firstCol}`, playerId);
+            this.players.set(playerId, { phase: 'none' });
             this.notifyWaiters(firstRow, firstCol);
             
             this.checkRep();
@@ -404,7 +419,8 @@ export class Board {
             const firstStateRow = this.states[firstRow];
             assert(firstStateRow !== undefined);
             firstStateRow[firstCol] = { status: 'up', card: firstCard, controller: undefined };
-            this.players.set(playerId, { phase: 'none', previousCards: [[firstRow, firstCol]] });
+            this.revealedBy.set(`${firstRow},${firstCol}`, playerId);
+            this.players.set(playerId, { phase: 'none' });
             this.notifyWaiters(firstRow, firstCol);
             
             this.checkRep();
@@ -444,7 +460,9 @@ export class Board {
         assert(firstStateRow !== undefined && secondStateRow !== undefined);
         firstStateRow[firstCol] = { status: 'up', card: firstCard, controller: undefined };
         secondStateRow[col] = { status: 'up', card: secondCard, controller: undefined };
-        this.players.set(playerId, { phase: 'none', previousCards: [[firstRow, firstCol], [row, col]] });
+        this.revealedBy.set(`${firstRow},${firstCol}`, playerId);
+        this.revealedBy.set(`${row},${col}`, playerId);
+        this.players.set(playerId, { phase: 'none' });
         this.notifyWaiters(firstRow, firstCol);
         this.notifyWaiters(row, col);
         
