@@ -50,6 +50,41 @@ export class Board {
     // board state (as returned by look(playerId)) for the watching player.
     private readonly watchers: Array<{ playerId: string, resolve: (s: string) => void, reject: (err: Error) => void }>;
 
+    // Abstraction function:
+    //   AF(rows, cols, grid, states, players, waitQueue, revealedBy, watchers) = 
+    //     a Memory Scramble game board with rows x cols spaces, where:
+    //     - grid[r][c] contains the card string at position (r, c) or undefined if removed
+    //     - states[r][c] represents whether the card at (r, c) is face-down, face-up 
+    //       (and if so, which player controls it), or empty
+    //     - players maps each player ID to their current state: no cards controlled,
+    //       controlling first card, or matched pair
+    //     - waitQueue tracks players waiting to control specific cards
+    //     - revealedBy tracks which player most recently revealed each face-up uncontrolled card
+    //     - watchers contains callbacks for clients waiting for the next board change
+    //
+    // Representation invariant:
+    //   - rows > 0 and cols > 0
+    //   - grid.length == rows and for all i, grid[i].length == cols
+    //   - states.length == rows and for all i, states[i].length == cols
+    //   - for all r,c: if grid[r][c] is undefined, then states[r][c].status == 'none'
+    //   - for all r,c: if grid[r][c] is defined, then states[r][c].status is 'down' or 'up'
+    //   - for all r,c: if states[r][c].status == 'up' and controller is defined, then that
+    //     player exists in players and controls a card at (r, c)
+    //   - for all player p in players: if p.phase == 'first', then states[p.row][p.col].status == 'up'
+    //     and states[p.row][p.col].controller == p's ID
+    //   - for all player p in players: if p.phase == 'matched', then both positions have status 'up'
+    //     and controller == p's ID
+    //   - no two players control the same card
+    //   - card strings are non-empty and contain no whitespace or newlines
+    //   - for all keys in revealedBy: position has a face-up uncontrolled card on the board
+    //
+    // Safety from rep exposure:
+    //   - rows, cols are immutable primitives
+    //   - grid, states, players, waitQueue, revealedBy, watchers are private and readonly references
+    //   - all public methods return defensive copies (strings) or immutable values
+    //   - CardState and PlayerState are internal types not exposed to clients
+    //   - no references to mutable internal data structures are returned to clients
+
     /**
      * Creates a new Board with the specified dimensions and card layout.
      * 
