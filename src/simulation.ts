@@ -14,38 +14,79 @@ import { Board } from './board.js';
  * @throws Error if an error occurs reading or parsing the board
  */
 async function simulationMain(): Promise<void> {
-    const filename = 'boards/ab.txt';
-    const board: Board = await Board.parseFromFile(filename);
-    const size = 5;
-    const players = 1;
-    const tries = 10;
-    const maxDelayMilliseconds = 100;
+    const filename = process.argv[2] ?? 'boards/ab.txt';
+    const players = Number(process.argv[3] ?? 3);
+    const tries = Number(process.argv[4] ?? 50);
+    const maxDelayMilliseconds = Number(process.argv[5] ?? 200);
 
-    // start up one or more players as concurrent asynchronous function calls
+    const board: Board = await Board.parseFromFile(filename);
+
+    // Determine board size from the look() header "RxC"
+    const header = (board.look('sim').split(/\r?\n/)[0] ?? '');
+    const dims = header.match(/^(\d+)x(\d+)$/);
+    if (!dims) throw new Error('invalid board header');
+    const rows = Number(dims[1]);
+    const cols = Number(dims[2]);
+
+    console.log(`simulation: file=${filename} players=${players} tries=${tries} maxDelay=${maxDelayMilliseconds}ms rows=${rows} cols=${cols}`);
+
+    // start up players concurrently
     const playerPromises: Array<Promise<void>> = [];
     for (let ii = 0; ii < players; ++ii) {
         playerPromises.push(player(ii));
     }
-    // wait for all the players to finish (unless one throws an exception)
+
+    // wait for all players to finish
     await Promise.all(playerPromises);
+    console.log('simulation: finished');
 
     /** @param playerNumber player to simulate */
     async function player(playerNumber: number): Promise<void> {
-        // TODO set up this player on the board if necessary
+        const id = `p${playerNumber}`;
 
         for (let jj = 0; jj < tries; ++jj) {
             try {
+                // random delay before attempting first flip
                 await timeout(Math.random() * maxDelayMilliseconds);
-                // TODO try to flip over a first card at (randomInt(size), randomInt(size))
-                //      which might wait until this player can control that card
 
-                await timeout(Math.random() * maxDelayMilliseconds);
-                // TODO and if that succeeded,
-                //      try to flip over a second card at (randomInt(size), randomInt(size))
+                const r1 = randomInt(rows);
+                const c1 = randomInt(cols);
+
+                try {
+                    console.log(`[${id}] attempt ${jj + 1}/${tries}: flipping first card at (${r1},${c1})`);
+                    // attempt first flip (may wait if controlled)
+                    await board.flip(id, r1, c1);
+                    console.log(`[${id}] V first card at (${r1},${c1}) flipped successfully`);
+                    
+                    // small pause before second flip
+                    await timeout(Math.random() * maxDelayMilliseconds);
+
+                    // pick a different position for second flip
+                    let r2 = randomInt(rows);
+                    let c2 = randomInt(cols);
+                    // ensure not the same as first
+                    while (r2 === r1 && c2 === c1) {
+                        r2 = randomInt(rows);
+                        c2 = randomInt(cols);
+                    }
+
+                    try {
+                        console.log(`[${id}] flipping second card at (${r2},${c2})`);
+                        await board.flip(id, r2, c2);
+                        console.log(`[${id}] V second card at (${r2},${c2}) flipped successfully`);
+                    } catch (err) {
+                        const message = err instanceof Error ? err.message : String(err);
+                        console.log(`[${id}] X second flip failed at (${r2},${c2}): ${message}`);
+                    }
+                } catch (err) {
+                    const message = err instanceof Error ? err.message : String(err);
+                    console.log(`[${id}] X first flip failed at (${r1},${c1}): ${message}`);
+                }
             } catch (err) {
-                console.error('attempt to flip a card failed:', err);
+                console.error(`[${id}] unexpected error:`, err);
             }
         }
+        console.log(`[${id}] finished all ${tries} attempts`);
     }
 }
 
