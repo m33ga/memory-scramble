@@ -50,35 +50,6 @@ export class Board {
     // board state (as returned by look(playerId)) for the watching player.
     private readonly watchers: Array<{ playerId: string, resolve: (s: string) => void, reject: (err: Error) => void }>;
 
-    // Abstraction function:
-    //   AF(rows, cols, grid, states, players, waitQueue) = a Memory Scramble game board with
-    //     rows x cols spaces, where grid[r][c] contains the card string at position (r, c) or
-    //     undefined if that card has been removed. states[r][c] represents whether the card
-    //     at (r, c) is face-down, face-up (and if so, which player controls it), or empty.
-    //     players maps each player ID to their current state (no cards, controlling first card,
-    //     or matched pair). waitQueue tracks players waiting to control specific cards.
-    //
-    // Representation invariant:
-    //   - rows > 0 and cols > 0
-    //   - grid.length == rows and for all i, grid[i].length == cols
-    //   - states.length == rows and for all i, states[i].length == cols
-    //   - for all r,c: if grid[r][c] is undefined, then states[r][c].status == 'none'
-    //   - for all r,c: if grid[r][c] is defined, then states[r][c].status is 'down' or 'up'
-    //   - for all r,c: if states[r][c].status == 'up' and controller is defined, then that
-    //     player exists in players and controls a card at (r, c)
-    //   - for all player p in players: if p.phase == 'first', then states[p.row][p.col].status == 'up'
-    //     and states[p.row][p.col].controller == p's ID
-    //   - for all player p in players: if p.phase == 'matched', then both positions have status 'up'
-    //     and controller == p's ID
-    //   - no two players control the same card
-    //   - card strings are non-empty and contain no whitespace or newlines
-    //
-    // Safety from rep exposure:
-    //   - rows, cols are immutable primitives
-    //   - grid, states, players, waitQueue are private and readonly references
-    //   - all methods return defensive copies or immutable values
-    //   - CardState and PlayerState are used internally only
-
     /**
      * Creates a new Board with the specified dimensions and card layout.
      * 
@@ -572,6 +543,86 @@ export class Board {
         const { promise, resolve, reject } = Promise.withResolvers<string>();
         this.watchers.push({ playerId, resolve, reject });
         return promise;
+    }
+
+    /**
+     * Apply a transformation function to all cards on the board.
+     *
+     * The transformation does not affect card state (face-up/down, controlled/not).
+     * Cards that have been removed from the board are not transformed.
+     *
+     * @param playerId identifier of player
+     * @param f transformation function mapping old card string to new card string
+     * @returns a promise that resolves to the board state for the given player after transformation
+     */
+    public async map(playerId: string, f: (card: string) => Promise<string>): Promise<string> {
+        this.checkRep();
+        
+        // collect all unique card strings currently on the board
+        const uniqueCards = new Set<string>();
+        for (let r = 0; r < this.rows; r++) {
+            for (let c = 0; c < this.cols; c++) {
+                const card = this.grid[r]?.[c];
+                if (card !== undefined) {
+                    uniqueCards.add(card);
+                }
+            }
+        }
+        
+        // transform each unique card
+        const transformations = new Map<string, string>();
+        for (const card of uniqueCards) {
+            const transformed = await f(card);
+            transformations.set(card, transformed);
+        }
+        
+        // atomically apply all transformations to the board
+        let hasChanges = false;
+        for (let r = 0; r < this.rows; r++) {
+            for (let c = 0; c < this.cols; c++) {
+                const card = this.grid[r]?.[c];
+                if (card !== undefined) {
+                    const newCard = transformations.get(card);
+                    if (newCard !== undefined && newCard !== card) {
+                        const gridRow = this.grid[r];
+                        assert(gridRow !== undefined);
+                        gridRow[c] = newCard;
+                        
+                        // Update state if card is face-up
+                        const state = this.states[r]?.[c];
+                        if (state !== undefined && state.status === 'up') {
+                            const stateRow = this.states[r];
+                            assert(stateRow !== undefined);
+                            stateRow[c] = { status: 'up', card: newCard, controller: state.controller };
+                        }
+                        
+                        // Update player state if they control this card
+                        for (const [pid, pstate] of this.players.entries()) {
+                            if (pstate.phase === 'first' && pstate.row === r && pstate.col === c) {
+                                this.players.set(pid, { ...pstate, card: newCard });
+                            } else if (pstate.phase === 'matched') {
+                                if (pstate.row1 === r && pstate.col1 === c) {
+                                    // Both matched cards have same string, so update both
+                                    this.players.set(pid, { ...pstate, card: newCard });
+                                } else if (pstate.row2 === r && pstate.col2 === c) {
+                                    this.players.set(pid, { ...pstate, card: newCard });
+                                }
+                            }
+                        }
+                        
+                        hasChanges = true;
+                    }
+                }
+            }
+        }
+        
+        // notify watchers if any cards changed
+        if (hasChanges) {
+            this.fireWatchers();
+        }
+        
+        this.checkRep();
+        return this.look(playerId);
     }
 
     /**
