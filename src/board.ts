@@ -540,12 +540,10 @@ export class Board {
         const waiters = this.waitQueue.get(key);
         
         if (waiters && waiters.length > 0) {
-            const waiter = waiters.shift()!;
-            waiter.resolve();
-            
-            if (waiters.length === 0) {
-                this.waitQueue.delete(key);
+            for (const waiter of waiters) {
+                waiter.resolve();
             }
+            this.waitQueue.delete(key);
         }
     }
 
