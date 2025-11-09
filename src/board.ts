@@ -326,6 +326,17 @@ export class Board {
             const wasFaceDown = this.states[row]?.[col]?.status === 'down';
 
             // Flip first card (skip notification if we're batching)
+            // If we performed cleanup and the target card is currently controlled
+            // by someone else, flipFirst will wait. In that case we MUST notify
+            // watchers immediately about the cleanup so other clients see the
+            // removal/turn-down even while this call waits for the card.
+            const targetState = this.states[row]?.[col];
+            const willWait = targetState !== undefined && targetState.status === 'up' && targetState.controller !== undefined && targetState.controller !== playerId;
+            if (batchNotify && willWait) {
+                // notify now about cleanup before possibly block waiting
+                this.fireWatchers();
+            }
+
             const result = await this.flipFirst(playerId, row, col, batchNotify);
 
             // Notify watchers once for all changes (cleanup + new flip)
