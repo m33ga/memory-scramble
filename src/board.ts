@@ -46,6 +46,9 @@ export class Board {
     private readonly waitQueue: Map<string, Array<{ resolve: () => void, reject: (err: Error) => void }>>;
     // maps position to the player who most recently revealed this face-up uncontrolled card
     private readonly revealedBy: Map<string, string>;
+    // watchers waiting for the next board change. Each watcher resolves with the
+    // board state (as returned by look(playerId)) for the watching player.
+    private readonly watchers: Array<{ playerId: string, resolve: (s: string) => void, reject: (err: Error) => void }>;
 
     // Abstraction function:
     //   AF(rows, cols, grid, states, players, waitQueue) = a Memory Scramble game board with
@@ -95,6 +98,7 @@ export class Board {
         this.players = new Map();
         this.waitQueue = new Map();
         this.revealedBy = new Map();
+        this.watchers = [];
         
         // Initialize grid and states
         for (let r = 0; r < rows; r++) {
@@ -260,6 +264,7 @@ export class Board {
         let playerState = this.players.get(playerId)!;
         
         // Handle previous turn cleanup (rules 3-A and 3-B)
+        let hasCleanup = false;
         if (playerState.phase === 'matched') {
             // Rule 3-A: remove matched cards
             const row1 = playerState.row1;
@@ -284,10 +289,13 @@ export class Board {
             // Notify waiting players about changes
             this.notifyWaiters(row1, col1);
             this.notifyWaiters(row2, col2);
+            // Delay watcher notification until after the new flip
+            hasCleanup = true;
         }
         
         if (playerState.phase === 'none') {
             // Rule 3-B: Turn down this player's uncontrolled face-up cards from previous turn
+            let hasTurnDown = false;
             for (let r = 0; r < this.rows; r++) {
                 for (let c = 0; c < this.cols; c++) {
                     const key = `${r},${c}`;
@@ -306,12 +314,27 @@ export class Board {
                         assert(stateRow !== undefined);
                         stateRow[c] = { status: 'down' };
                         this.revealedBy.delete(key);
+                        hasTurnDown = true;
                     }
                 }
             }
-            
-            // Trying to flip FIRST card
-            return this.flipFirst(playerId, row, col);
+
+            // If cleanup happened, batch it with the new flip into one notification
+            const batchNotify = hasCleanup || hasTurnDown;
+
+            // Check if target card changes from down to up
+            const wasFaceDown = this.states[row]?.[col]?.status === 'down';
+
+            // Flip first card (skip notification if we're batching)
+            const result = await this.flipFirst(playerId, row, col, batchNotify);
+
+            // Notify watchers once for all changes (cleanup + new flip)
+            const nowFaceUp = this.states[row]?.[col]?.status === 'up';
+            if (batchNotify || (wasFaceDown && nowFaceUp)) {
+                this.fireWatchers();
+            }
+
+            return result;
         } else {
             // Trying to flip SECOND card
             return this.flipSecond(playerId, row, col);
@@ -324,9 +347,10 @@ export class Board {
      * @param playerId the player ID
      * @param row the row of the card
      * @param col the column of the card
+     * @param skipNotify if true, don't notify watchers (caller will do it)
      * @returns board state after flip
      */
-    private async flipFirst(playerId: string, row: number, col: number): Promise<string> {
+    private async flipFirst(playerId: string, row: number, col: number, skipNotify: boolean = false): Promise<string> {
         const state = this.states[row]?.[col];
         assert(state !== undefined);
         
@@ -344,6 +368,8 @@ export class Board {
             assert(stateRow !== undefined);
             stateRow[col] = { status: 'up', card, controller: playerId };
             this.players.set(playerId, { phase: 'first', row, col, card });
+            // A card turned face up is a board change
+            if (!skipNotify) this.fireWatchers();
             this.checkRep();
             return this.look(playerId);
         }
@@ -435,6 +461,8 @@ export class Board {
             const stateRow = this.states[row];
             assert(stateRow !== undefined);
             stateRow[col] = { status: 'up', card: secondCard, controller: undefined };
+            // turning a card face-up is a board change
+            this.fireWatchers();
         }
         
         // Rule 2-D: cards match
@@ -463,6 +491,7 @@ export class Board {
         this.revealedBy.set(`${firstRow},${firstCol}`, playerId);
         this.revealedBy.set(`${row},${col}`, playerId);
         this.players.set(playerId, { phase: 'none' });
+        this.fireWatchers();
         this.notifyWaiters(firstRow, firstCol);
         this.notifyWaiters(row, col);
         
@@ -507,6 +536,33 @@ export class Board {
                 this.waitQueue.delete(key);
             }
         }
+    }
+
+    /**
+     * Notify all pending watchers that the board changed. Each watcher
+     * receives the current board state as a string produced by look(playerId).
+     */
+    private fireWatchers(): void {
+        if (this.watchers.length === 0) return;
+
+        const toNotify = this.watchers.splice(0, this.watchers.length);
+        for (const w of toNotify) {
+            try {
+                w.resolve(this.look(w.playerId));
+            } catch (err) {
+                w.reject(err instanceof Error ? err : new Error(String(err)));
+            }
+        }
+    }
+
+    /**
+     * Wait until the board next changes, then resolve with the board state for
+     * the given player.
+     */
+    public async watch(playerId: string): Promise<string> {
+        const { promise, resolve, reject } = Promise.withResolvers<string>();
+        this.watchers.push({ playerId, resolve, reject });
+        return promise;
     }
 
     /**
