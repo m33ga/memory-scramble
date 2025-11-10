@@ -44,8 +44,6 @@ export class Board {
     private readonly players: Map<string, PlayerState>;
     // maps position to list of waiting players who want to control that card
     private readonly waitQueue: Map<string, Array<{ resolve: () => void, reject: (err: Error) => void }>>;
-    // maps position to the current lock promise (ensures sequential access)
-    private readonly cellLocks: Map<string, Promise<void>>;
     // maps position to the player who most recently revealed this face-up uncontrolled card
     private readonly revealedBy: Map<string, string>;
     // watchers waiting for the next board change. Each watcher resolves with the
@@ -53,7 +51,7 @@ export class Board {
     private readonly watchers: Array<{ playerId: string, resolve: (s: string) => void, reject: (err: Error) => void }>;
 
     // Abstraction function:
-    //   AF(rows, cols, grid, states, players, waitQueue, cellLocks, revealedBy, watchers) = 
+    //   AF(rows, cols, grid, states, players, waitQueue, revealedBy, watchers) = 
     //     a Memory Scramble game board with rows x cols spaces, where:
     //     - grid[r][c] contains the card string at position (r, c) or undefined if removed
     //     - states[r][c] represents whether the card at (r, c) is face-down, face-up 
@@ -61,7 +59,6 @@ export class Board {
     //     - players maps each player ID to their current state: no cards controlled,
     //       controlling first card, or matched pair
     //     - waitQueue tracks players waiting to control specific cards
-    //     - cellLocks ensures sequential processing of waiters at each position (FIFO)
     //     - revealedBy tracks which player most recently revealed each face-up uncontrolled card
     //     - watchers contains callbacks for clients waiting for the next board change
     //
@@ -83,7 +80,7 @@ export class Board {
     //
     // Safety from rep exposure:
     //   - rows, cols are immutable primitives
-    //   - grid, states, players, waitQueue, cellLocks, revealedBy, watchers are private and readonly references
+    //   - grid, states, players, waitQueue, revealedBy, watchers are private and readonly references
     //   - all public methods return defensive copies (strings) or immutable values
     //   - CardState and PlayerState are internal types not exposed to clients
     //   - no references to mutable internal data structures are returned to clients
@@ -106,7 +103,6 @@ export class Board {
         this.states = [];
         this.players = new Map();
         this.waitQueue = new Map();
-        this.cellLocks = new Map();
         this.revealedBy = new Map();
         this.watchers = [];
         
@@ -522,7 +518,6 @@ export class Board {
 
     /**
      * Wait for a card to become available (not controlled by another player).
-     * Uses a queue-based lock to ensure waiters are processed in FIFO order.
      * 
      * @param row the row of the card
      * @param col the column of the card
@@ -530,43 +525,18 @@ export class Board {
      */
     private async waitForCard(row: number, col: number): Promise<void> {
         const key = `${row},${col}`;
-        
-        // Get the current lock promise (or create a resolved one if none exists)
-        const previousLock = this.cellLocks.get(key) ?? Promise.resolve();
-        
-        // Create a new lock that will be released when this waiter is done
-        let releaseNextWaiter!: () => void;
-        const nextLock = new Promise<void>(resolve => { releaseNextWaiter = resolve; });
-        this.cellLocks.set(key, nextLock);
-        
-        try {
-            // Wait for all previous waiters to finish
-            await previousLock;
-            
-            // Now it's our turn - check if card is still unavailable
-            const state = this.states[row]?.[col];
-            if (state !== undefined && state.status === 'up' && state.controller !== undefined) {
-                // Card is still controlled, wait for notification
-                const { promise, resolve, reject } = Promise.withResolvers<void>();
-                
-                if (!this.waitQueue.has(key)) {
-                    this.waitQueue.set(key, []);
-                }
-                this.waitQueue.get(key)!.push({ resolve, reject });
-                
-                await promise;
-            }
-            // Card is now available (either was freed or removed)
-        } finally {
-            // Release the next waiter in line
-            releaseNextWaiter();
+        const { promise, resolve, reject } = Promise.withResolvers<void>();
+
+        if (!this.waitQueue.has(key)) {
+            this.waitQueue.set(key, []);
         }
+        this.waitQueue.get(key)!.push({ resolve, reject });
+
+        await promise;
     }
 
     /**
      * Notify waiting players that a card is now available.
-     * Wakes up ALL waiters because each has its own lock position in the queue.
-     * The lock system ensures they process sequentially despite being woken simultaneously.
      * 
      * @param row the row of the card
      * @param col the column of the card
@@ -576,7 +546,6 @@ export class Board {
         const waiters = this.waitQueue.get(key);
         
         if (waiters && waiters.length > 0) {
-            // Wake all waiters - the cellLock queue ensures they process in order
             for (const waiter of waiters) {
                 waiter.resolve();
             }

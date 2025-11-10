@@ -564,52 +564,5 @@ describe('Board', function() {
             assert.strictEqual(lines[2], 'up Y'); // (0,1) - Alice sees as 'up'
             assert.strictEqual(lines[5], 'up Y'); // (1,1) - Alice sees as 'up'
         });
-
-        it('sequential waiter processing with cellLocks prevents race conditions', async function() {
-            // Create board: X X Y Y
-            const board = await Board.parseFromFile('boards/ab.txt');
-            
-            // Alice flips first X at (0,0)
-            await board.flip('Alice', 0, 0);
-            
-            // Bob, Carol, Dave all try to flip (0,0) - they all wait
-            const order: string[] = [];
-            
-            const bobPromise = board.flip('Bob', 0, 0).then(result => {
-                order.push('Bob');
-                return result;
-            });
-            
-            const carolPromise = board.flip('Carol', 0, 0).then(result => {
-                order.push('Carol');
-                return result;
-            });
-            
-            const davePromise = board.flip('Dave', 0, 0).then(result => {
-                order.push('Dave');
-                return result;
-            });
-            
-            // Give time for all three to enter wait queue
-            await new Promise(resolve => setTimeout(resolve, 10));
-            
-            // Alice flips second X at (0,1) - doesn't match, releases (0,0)
-            await board.flip('Alice', 0, 1);
-            
-            // All three waiters wake up, but cellLock ensures they process sequentially
-            await Promise.all([bobPromise, carolPromise, davePromise]);
-            
-            // Verify they processed in FIFO order (Bob, Carol, Dave)
-            assert.strictEqual(order.length, 3);
-            assert.strictEqual(order[0], 'Bob', 'Bob should process first (first in queue)');
-            assert.strictEqual(order[1], 'Carol', 'Carol should process second');
-            assert.strictEqual(order[2], 'Dave', 'Dave should process third (last in queue)');
-            
-            // Verify final state: Bob controls (0,0), Carol and Dave failed
-            const result = board.look('Alice');
-            const lines = result.split('\n');
-            assert.strictEqual(lines[1], 'up X'); // (0,0) controlled by Bob (Alice sees as 'up')
-            assert.strictEqual(lines[2], 'up X'); // (0,1) face-up uncontrolled
-        });
     });
 });
