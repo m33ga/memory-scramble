@@ -1,0 +1,12 @@
+services:
+  memory-scramble:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8079:8080"
+    volumes:
+      - ./boards:/app/boards
+      - ./public:/app/public
+    restart: unless-stopped
+    container_name: memory-scramble-app
