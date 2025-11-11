@@ -6,48 +6,6 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 
 /**
- * Simple async mutex for serializing concurrent operations.
- * Ensures that only one operation holds the lock at a time.
- * 
- * Representation invariant:
- *   - if locked is true, at most one caller is executing in the critical section
- *   - waiters contains resolve callbacks for callers waiting to acquire the lock
- *   - waiters are served in FIFO order
- * 
- * Safety from rep exposure:
- *   - all fields are private
- *   - waiters array is never exposed to clients
- *   - no mutable objects are returned
- */
-class Mutex {
-    private locked = false;
-    private readonly waiters: Array<() => void> = [];
-
-    /**
-     * Acquire the lock. If already locked, waits until released.
-     */
-    async lock(): Promise<void> {
-        if (!this.locked) {
-            this.locked = true;
-            return;
-        }
-        await new Promise<void>(resolve => this.waiters.push(resolve));
-    }
-
-    /**
-     * Release the lock and wake the next waiter.
-     */
-    unlock(): void {
-        if (this.waiters.length > 0) {
-            const next = this.waiters.shift()!;
-            next(); // Wake next waiter, they now hold the lock
-        } else {
-            this.locked = false;
-        }
-    }
-}
-
-/**
  * Represents the state of a card at a specific position on the board.
  */
 type CardState = 
@@ -91,11 +49,9 @@ export class Board {
     // watchers waiting for the next board change. Each watcher resolves with the
     // board state (as returned by look(playerId)) for the watching player.
     private readonly watchers: Array<{ playerId: string, resolve: (s: string) => void, reject: (err: Error) => void }>;
-    // per-cell mutex to prevent race conditions when accessing individual cells
-    private readonly cellMutexes: Map<string, Mutex> = new Map();
 
     // Abstraction function:
-    //   AF(rows, cols, grid, states, players, waitQueue, revealedBy, watchers, cellMutexes) = 
+    //   AF(rows, cols, grid, states, players, waitQueue, revealedBy, watchers) = 
     //     a Memory Scramble game board with rows x cols spaces, where:
     //     - grid[r][c] contains the card string at position (r, c) or undefined if removed
     //     - states[r][c] represents whether the card at (r, c) is face-down, face-up 
@@ -105,7 +61,6 @@ export class Board {
     //     - waitQueue tracks players waiting to control specific cards
     //     - revealedBy tracks which player most recently revealed each face-up uncontrolled card
     //     - watchers contains callbacks for clients waiting for the next board change
-    //     - cellMutexes ensures operations on each cell execute atomically (no interleaving per cell)
     //
     // Representation invariant:
     //   - rows > 0 and cols > 0
@@ -125,11 +80,10 @@ export class Board {
     //
     // Safety from rep exposure:
     //   - rows, cols are immutable primitives
-    //   - grid, states, players, waitQueue, revealedBy, watchers, cellMutexes are private and readonly references
+    //   - grid, states, players, waitQueue, revealedBy, watchers are private and readonly references
     //   - all public methods return defensive copies (strings) or immutable values
     //   - CardState and PlayerState are internal types not exposed to clients
     //   - no references to mutable internal data structures are returned to clients
-    //   - cellMutexes prevent concurrent modifications to same cell that could expose inconsistent state
 
     /**
      * Creates a new Board with the specified dimensions and card layout.
@@ -221,23 +175,6 @@ export class Board {
         }
         
         return new Board(rows, cols, cards);
-    }
-
-    /**
-     * Get or create the mutex for a specific cell.
-     * 
-     * @param row the row of the cell
-     * @param col the column of the cell
-     * @returns the mutex for that cell
-     */
-    private getCellMutex(row: number, col: number): Mutex {
-        const key = `${row},${col}`;
-        let mutex = this.cellMutexes.get(key);
-        if (!mutex) {
-            mutex = new Mutex();
-            this.cellMutexes.set(key, mutex);
-        }
-        return mutex;
     }
 
     /**
@@ -361,7 +298,7 @@ export class Board {
             // Delay watcher notification until after the new flip
             hasCleanup = true;
         }
-
+        
         if (playerState.phase === 'none') {
             // Rule 3-B: Turn down this player's uncontrolled face-up cards from previous turn
             let hasTurnDown = false;
@@ -370,7 +307,7 @@ export class Board {
                     const key = `${r},${c}`;
                     const state = this.states[r]?.[c];
                     const card = this.grid[r]?.[c];
-
+                    
                     // Only turn down cards that:
                     // 1. Still exist on the board
                     // 2. Are face up
@@ -417,13 +354,7 @@ export class Board {
             return result;
         } else {
             // Trying to flip SECOND card
-            const m = this.getCellMutex(row, col);
-            await m.lock();
-            try {
-                return await this.flipSecond(playerId, row, col);
-            } finally {
-                m.unlock();
-            }
+            return this.flipSecond(playerId, row, col);
         }
     }
 
@@ -437,69 +368,55 @@ export class Board {
      * @returns board state after flip
      */
     private async flipFirst(playerId: string, row: number, col: number, skipNotify: boolean = false): Promise<string> {
-        const m = this.getCellMutex(row, col);
-        await m.lock();
+        const state = this.states[row]?.[col];
+        assert(state !== undefined);
         
-        let lockHeld = true;
-        try {
-            const state = this.states[row]?.[col];
-            assert(state !== undefined);
-            
-            // Rule 1-A: no card there
-            if (!(state) || state.status === 'none') {
-                throw new Error('no card at position');
-            }
-            
-            const card = this.grid[row]?.[col];
-            assert(card !== undefined);
-            
-            // Rule 1-B: card is face down
-            if (state.status === 'down') {
-                const stateRow = this.states[row];
-                assert(stateRow !== undefined);
-                stateRow[col] = { status: 'up', card, controller: playerId };
-                this.players.set(playerId, { phase: 'first', row, col, card });
-                // A card turned face up is a board change
-                if (!skipNotify) this.fireWatchers();
-                this.checkRep();
-                return this.look(playerId);
-            }
-            
-            // Rule 1-C: card is face up but not controlled
-            if (state.status === 'up' && state.controller === undefined) {
-                const stateRow = this.states[row];
-                assert(stateRow !== undefined);
-                stateRow[col] = { status: 'up', card, controller: playerId };
-                // This player is now taking control, so update who revealed it
-                this.revealedBy.set(`${row},${col}`, playerId);
-                this.players.set(playerId, { phase: 'first', row, col, card });
-                this.checkRep();
-                return this.look(playerId);
-            }
-            
-            // Rule 1-D: card is face up and controlled by another player - wait
-            if (state.status === 'up' && state.controller !== undefined && state.controller !== playerId) {
-                // CRITICAL: Release lock before waiting to avoid deadlock
-                m.unlock();
-                lockHeld = false;
-                await this.waitForCard(row, col);
-                // After waiting, retry from the beginning (will re-acquire lock)
-                return this.flipFirst(playerId, row, col, skipNotify);
-            }
-            
-            // Card is already controlled by this player (shouldn't happen in normal gameplay)
+        // Rule 1-A: no card there
+        if (!(state) || state.status === 'none') {
+            throw new Error('no card at position');
+        }
+        
+        const card = this.grid[row]?.[col];
+        assert(card !== undefined);
+        
+        // Rule 1-B: card is face down
+        if (state.status === 'down') {
             const stateRow = this.states[row];
             assert(stateRow !== undefined);
             stateRow[col] = { status: 'up', card, controller: playerId };
             this.players.set(playerId, { phase: 'first', row, col, card });
+            // A card turned face up is a board change
+            if (!skipNotify) this.fireWatchers();
             this.checkRep();
             return this.look(playerId);
-        } finally {
-            // Only unlock if we still hold the lock
-            if (lockHeld) {
-                m.unlock();
-            }
         }
+        
+        // Rule 1-C: card is face up but not controlled
+        if (state.status === 'up' && state.controller === undefined) {
+            const stateRow = this.states[row];
+            assert(stateRow !== undefined);
+            stateRow[col] = { status: 'up', card, controller: playerId };
+            // This player is now taking control, so update who revealed it
+            this.revealedBy.set(`${row},${col}`, playerId);
+            this.players.set(playerId, { phase: 'first', row, col, card });
+            this.checkRep();
+            return this.look(playerId);
+        }
+        
+        // Rule 1-D: card is face up and controlled by another player - wait
+        if (state.status === 'up' && state.controller !== undefined && state.controller !== playerId) {
+            await this.waitForCard(row, col);
+            // After waiting, try again
+            return this.flipFirst(playerId, row, col);
+        }
+        
+        // Card is already controlled by this player (shouldn't happen in normal gameplay)
+        const stateRow = this.states[row];
+        assert(stateRow !== undefined);
+        stateRow[col] = { status: 'up', card, controller: playerId };
+        this.players.set(playerId, { phase: 'first', row, col, card });
+        this.checkRep();
+        return this.look(playerId);
     }
 
     /**
